@@ -1,0 +1,345 @@
+# Builds and publishes Windows on ARM (ARM64) releases of Mister Download Manager.
+#
+# Why this exists: upstream (anefzaoui/misterdownloadmanager) ships x64 and x86 Windows builds
+# only, and those load the Visual C++ runtime dynamically -- on a PC without it (0xC0000135,
+# VCRUNTIME140.dll missing) nothing starts. The ARM64 build here is native, and upstream's
+# .cargo/config.toml builds it with +crt-static, so it needs no runtime from Windows at all.
+#
+# Why a repository of its own instead of a fork: a fork inherits upstream's 1973-fork network,
+# and GitHub suspends Actions on a fork that sees "the scale of GitHub Actions usage" -- which
+# a handful of Windows-on-ARM builds is enough to do. This repository is not a fork
+# (network_count 0), so its Actions allowance is its own. It holds no copy of upstream's
+# 259 MB tree: the build checks upstream out, then applies fork/patch.ps1.
+#
+# What a release here does:
+#   1. Finds upstream's newest release (or the tag/main asked for by hand).
+#   2. Skips the work when this repository already published that version.
+#   3. Checks upstream's code out, applies fork/patch.ps1 -- this repository's own release
+#      feed and its own signing key -- builds ARM64, packs the installer and the zips, runs
+#      upstream's smoke test.
+#   4. Signs SHA256SUMS.txt (and ffmpeg-builds.txt where upstream has one) with
+#      MDM_RELEASE_KEY, this repository's own private key, then publishes the release here.
+#      MDM updates itself only from a checksum list signed by the key built into it, so the
+#      key the patch puts into the program and the key that signs here must be a pair.
+#
+# Set up once, in this repository's settings:
+#   - Settings -> Actions -> General -> Workflow permissions: "Read and write permissions";
+#   - Settings -> Secrets and variables -> Actions -> MDM_RELEASE_KEY: the contents of
+#     fork/keys/mdm-release-secret.asc (never commit that file).
+name: Windows ARM64 release
+
+'on':
+  # Sent by watch-upstream.yml in this repository, which is the only way GitHub lets one
+  # repository react to another's releases without a bot account.
+  repository_dispatch:
+    types: [upstream-release]
+  # GitHub cannot trigger a workflow on another repository's release, so this asks upstream
+  # once a day as well. One API request when there is nothing new.
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream tag to build, or main. Empty builds upstream's newest release.
+        type: string
+        required: false
+
+permissions:
+  contents: write # the release
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  UPSTREAM: anefzaoui/misterdownloadmanager
+  THIS: QianFengMax/mdm-arm64
+
+jobs:
+  # Which upstream version, and whether this repository already has it. Everything else is
+  # skipped rather than failed when there is nothing to do.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      name: ${{ steps.pick.outputs.name }}
+      build: ${{ steps.pick.outputs.build }}
+    steps:
+      - name: The newest upstream release, against this repository's
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASKED: ${{ inputs.tag }}
+          DISPATCHED: ${{ github.event.client_payload.tag }}
+        run: |
+          set -euo pipefail
+          # What to build: the tag asked for, a dispatch's tag, else upstream's newest release.
+          if [ -n "${ASKED:-}" ]; then
+            ref="$ASKED"
+          elif [ -n "${DISPATCHED:-}" ]; then
+            ref="$DISPATCHED"
+          else
+            ref=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          fi
+          [ -n "$ref" ] || { echo "nothing to build" >&2; exit 1; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+          # main: the one ref whose ARM64 packaging exists before a release carries it. Its
+          # version is Cargo.toml's there (0.6.0-pre.1 between releases), never upstream's
+          # newest tag, so it cannot be mistaken for that release or sort below it.
+          if [ "$ref" = "main" ]; then
+            name=$(gh api "repos/$UPSTREAM/contents/Cargo.toml?ref=main" \
+              -H "Accept: application/vnd.github.raw" \
+              | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+            [ -n "$name" ] || { echo "Cargo.toml on main has no version" >&2; exit 1; }
+            name="v$name"
+          else
+            # A pre-release is never published (upstream's version.py refuses one too).
+            case "${ref#v}" in
+              *-*) echo "::warning::$ref is a pre-release: nothing to publish"; echo "build=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+            esac
+            name="$ref"
+            # ARM64 packaging has to exist in that tag. Upstream's Windows on ARM support is on
+            # main only: every release so far has a tools/installer/build.ps1 without -Arch,
+            # which builds x64 and nothing else, and no smoke.py. Building arm64 with that
+            # script produces ARM64 programs packed under x64 names, and a smoke test that
+            # fails -- which is exactly what a first attempt did.
+            if ! gh api "repos/$UPSTREAM/contents/tools/installer/build.ps1?ref=$ref" \
+                 -H "Accept: application/vnd.github.raw" 2>/dev/null | grep -q 'ValidateSet.*arm64'; then
+              echo "::warning::$ref has no ARM64 packaging (tools/installer/build.ps1 there has no -Arch arm64; upstream's Windows on ARM support is on main only). Nothing built. Run this workflow with tag=main to build the next release's ARM64 files."
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+          # Already published here? Then nothing to do (the daily check mostly lands here).
+          have=$(gh api "repos/$THIS/releases/tags/$name" --jq .tag_name 2>/dev/null || true)
+          if [ "$have" = "$name" ]; then
+            echo "$name is already published here: nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "building $name (from $ref)"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # A release nobody can update to is worse than none: without the key, stop before building.
+      - name: The signing key is there
+        if: steps.pick.outputs.build == 'true'
+        env:
+          KEY: ${{ secrets.MDM_RELEASE_KEY }}
+        run: |
+          if [ -z "$KEY" ]; then
+            echo "::error::MDM_RELEASE_KEY isn't set, so the release could not be signed and no copy of MDM would update to it. Add fork/keys/mdm-release-secret.asc as the secret MDM_RELEASE_KEY (Settings -> Secrets and variables -> Actions)."
+            exit 1
+          fi
+
+  windows-arm64:
+    name: windows-arm64
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    # A cold build with its smoke test takes about 25 minutes; a stuck or long-queued ARM
+    # runner is cut off instead of holding the job for GitHub's 6 hours.
+    timeout-minutes: 120
+    runs-on: windows-11-arm
+    steps:
+      # Upstream's code, at the tag or main being built -- this repository keeps no copy of it.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.plan.outputs.ref }}
+          path: src
+          persist-credentials: false
+
+      # This repository's own: fork/patch.ps1 and fork/keys.
+      - uses: actions/checkout@v4
+        with:
+          path: this
+          persist-credentials: false
+
+      # Windows on ARM's runner may come without rustup: rustup's own installer, checked.
+      - name: rustup
+        shell: pwsh
+        working-directory: src
+        run: |
+          if (Get-Command rustup -ErrorAction SilentlyContinue) { exit 0 }
+          $url = "https://static.rust-lang.org/rustup/dist/aarch64-pc-windows-msvc/rustup-init.exe"
+          $exe = "$env:RUNNER_TEMP\rustup-init.exe"
+          Invoke-WebRequest $url -OutFile $exe
+          $want = (Invoke-WebRequest "$url.sha256").Content.Split()[0]
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $want) { throw "rustup-init's checksum doesn't match" }
+          & $exe -y --default-toolchain none --profile minimal
+          if ($LASTEXITCODE) { throw "rustup-init failed" }
+          "$env:USERPROFILE\.cargo\bin" >> $env:GITHUB_PATH
+
+      - name: Toolchain
+        working-directory: src
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-pc-windows-msvc
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/target
+          key: arm64-${{ needs.plan.outputs.name }}-${{ hashFiles('src/Cargo.lock') }}
+          restore-keys: arm64-
+
+      # LLVM (clang and libclang) for BoringSSL's and AWS-LC's assembly and bindings on ARM64:
+      # .cargo/windows-arm64.cmake says why (no NASM there).
+      - name: LLVM
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\clang-cl.exe")) {
+            choco install llvm --no-progress -y
+          }
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+
+      # Inno Setup 6.3 or later: the installer and the portable/plain zips.
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+
+      # This repository's release feed and signing key, into upstream's tree (never committed).
+      - name: This repository's changes
+        shell: pwsh
+        run: ./this/fork/patch.ps1 -Repo ./src -KeyFile ./this/fork/keys/mdm-release.asc -Owner QianFengMax -Name mdm-arm64
+
+      - name: Installer and portable zip
+        shell: pwsh
+        working-directory: src
+        run: ./tools/installer/build.ps1 -Arch arm64
+
+      # The programs on the machine that built them, for this processor: the app downloads a
+      # file and gets it whole (tools/installer/smoke.py).
+      - name: Smoke test
+        working-directory: src
+        run: python tools/installer/smoke.py target/aarch64-pc-windows-msvc/release arm64
+
+      # The programs say which version they are: the one being published.
+      - name: The version built is the one named
+        shell: pwsh
+        working-directory: src
+        run: |
+          $want = "${{ needs.plan.outputs.name }}"
+          $got = "v" + (python tools/release/version.py get).Trim()
+          if ($got -ne $want) { throw "this build is $got but it would be published as $want" }
+          "version $got"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64
+          # ffmpeg-builds.txt is upstream main's alone (older tags' build.ps1 writes none), so a
+          # missing one must not fail the step: @v4 errors only when nothing at all matched.
+          path: |
+            src/target/dist/MisterDownloadManager-*
+            src/target/dist/SHA256SUMS.txt
+            src/target/dist/ffmpeg-builds.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # Signing and publishing on a runner of its own: it needs the private key, and the build job
+  # never does.
+  publish:
+    name: publish
+    needs: [plan, windows-arm64]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: this
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64
+          path: dist
+
+      # One SHA256SUMS.txt over everything the release carries. build.ps1 leaves its own
+      # per-run list; this is the release's.
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem dist -File | Where-Object { $_.Name -like "MisterDownloadManager-*" } | Sort-Object Name
+          if (-not $files) { throw "nothing to publish: no files in dist" }
+          $sums = $files | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" }
+          Set-Content -Encoding ascii (Join-Path dist "SHA256SUMS.txt") $sums
+          Get-ChildItem dist -File | ForEach-Object { "{0}  {1:N1} MB" -f $_.Name, ($_.Length / 1MB) }
+
+      # Signed with this repository's own key -- the one the patch builds into the program, so
+      # the copies built here update to the releases here.
+      - name: Sign the checksum list
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.MDM_RELEASE_KEY }}
+          FPR: 4504764674420F173D1CDEF48B525161A57B64A2
+        run: |
+          if (-not $env:KEY) { throw "MDM_RELEASE_KEY isn't set" }
+          # The secret has to arrive as an armored key with its line breaks: one saved through
+          # a PowerShell pipeline can lose them and gpg then says only "no valid OpenPGP data
+          # found". Write it byte for byte, and check what came in before using it.
+          $keyPath = Join-Path $env:RUNNER_TEMP "mdm-release-secret.asc"
+          [IO.File]::WriteAllText($keyPath, $env:KEY.Trim() + "`n", (New-Object Text.UTF8Encoding $false))
+          $head = ($env:KEY -split "`r?`n")[0]
+          if ($head -notmatch '^-----BEGIN PGP PRIVATE KEY BLOCK-----') {
+            throw "MDM_RELEASE_KEY doesn't start with '-----BEGIN PGP PRIVATE KEY BLOCK-----': it is $($env:KEY.Length) characters and starts '$($head.Substring(0, [Math]::Min(40, $head.Length)))'. Save fork/keys/mdm-release-secret.asc again, keeping the file's line breaks."
+          }
+          # Git for Windows' gpg is an MSYS program: it takes --homedir and every path as POSIX
+          # (/d/a/...), not as the Windows form PowerShell builds (D:\a\...). cygpath converts.
+          $ghDir = Join-Path $env:RUNNER_TEMP "gnupg"
+          New-Item -ItemType Directory -Force $ghDir | Out-Null
+          $gh = (cygpath -u $ghDir).Trim()
+          $key = (cygpath -u $keyPath).Trim()
+          gpg --homedir $gh --batch --import $key
+          if ($LASTEXITCODE) { throw "importing the signing key failed" }
+          Remove-Item $keyPath
+
+          # ffmpeg-builds.txt: upstream main's MDM installs ffmpeg only from a list this key
+          # signed (crates/tools/src/ffmpeg.rs). It ships beside SHA256SUMS.txt, not in it.
+          # Older versions have no such list, so it is signed only when the release carries one.
+          $sign = @("SHA256SUMS.txt")
+          if (Test-Path dist/ffmpeg-builds.txt) { $sign += "ffmpeg-builds.txt" }
+          else { "::notice::this release carries no ffmpeg-builds.txt: signing SHA256SUMS.txt only" }
+          foreach ($f in $sign) {
+            $p = (cygpath -u (Join-Path $PWD "dist/$f")).Trim()
+            gpg --homedir $gh --batch --yes --detach-sign --local-user $env:FPR --output "$p.sig" $p
+            if ($LASTEXITCODE) { throw "signing $f failed" }
+            gpg --homedir $gh --batch --verify "$p.sig" $p
+            if ($LASTEXITCODE) { throw "the signature of $f doesn't verify" }
+            "signed $f"
+          }
+
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ needs.plan.outputs.name }}
+          REF: ${{ needs.plan.outputs.ref }}
+        run: |
+          $files = Get-ChildItem dist -File | ForEach-Object { $_.FullName }
+          $notes = @"
+          Windows on ARM (ARM64), native, built from upstream's ``$env:REF`` with this
+          repository's own release feed and signing key.
+
+          The installer needs no Visual C++ runtime: the C runtime is built into the programs.
+          It replaces the x64 build in place (the same AppId).
+
+          ``SHA256SUMS.txt`` is signed with this repository's release key (fingerprint
+          ``4504764674420F173D1CDEF48B525161A57B64A2``); copies of MDM built here update
+          themselves from the releases in this repository.
+          "@
+          gh release create $env:NAME @files --repo $env:THIS --title "Mister Download Manager $env:NAME (Windows ARM64)" --notes $notes
+          if ($LASTEXITCODE) { throw "publishing the release failed" }
+          # Deliberately not marked "pre-release" on GitHub even when the version is one (main's
+          # -pre.N): that flag keeps a release out of releases/latest, which is the address the
+          # update check reads, so copies built here could never update to it. The version
+          # number still says it is a pre-release.
+          "published $env:NAME"
